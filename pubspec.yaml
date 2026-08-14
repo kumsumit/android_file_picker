@@ -1,0 +1,37 @@
+name: android_file_picker
+description: Android implementation of the file_picker plugin.
+version: 1.0.0
+publish_to: none
+homepage: https://github.com/miguelpruivo/flutter_file_picker/tree/master/packages/file_picker_android
+repository: https://github.com/miguelpruivo/flutter_file_picker/tree/master/packages/file_picker_android
+topics:
+  - file-picker
+  - android
+
+resolution: workspace
+
+environment:
+  sdk: ">=3.13.0 <4.0.0"
+  flutter: ">=3.47.0"
+
+flutter:
+  plugin:
+    implements: file_picker
+    platforms:
+      android:
+        package: com.mr.flutter.plugin.filepicker
+        pluginClass: FilePickerPlugin
+        dartPluginClass: FilePickerAndroid
+
+dependencies:
+  flutter:
+    sdk: flutter
+  file_picker_platform_interface:
+    git: https://github.com/kumsumit/file_picker_platform_interface.git
+  cross_file: ^0.3.5+4
+  path: ^1.9.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
