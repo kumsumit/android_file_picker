@@ -1,3 +1,9 @@
+## Unreleased
+
+- **BREAKING CHANGE**: `PlatformFile.xFile` now returns a `cross_file` 0.4 `XFile`, whose API differs from 0.3.
+- **BREAKING CHANGE**: Requires Flutter 3.50 and Dart 3.14 or newer.
+- A file that was not copied to the cache (`copyToCache: false`) can now be read, through the system's `ContentResolver`.
+
 ## 2.4.2
 
 - Fixed `onFileLoading` and `onFileSaving` reporting `FilePickerStatus.done` twice for every pick and save since 2.1.5. [#2397](https://github.com/vicajilau/flutter_file_picker/issues/2397)
