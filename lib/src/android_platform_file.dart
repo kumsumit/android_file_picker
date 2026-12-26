@@ -11,6 +11,7 @@ import 'android_saf_handle.dart';
 
 /// A [PlatformFile] implementation for Android.
 base class AndroidPlatformFile extends PlatformFile {
+  /// Creates a new [AndroidPlatformFile] instance from the given [name], [uri] and [safHandle].
   AndroidPlatformFile({
     required this.name,
     required this.uri,
@@ -20,6 +21,7 @@ base class AndroidPlatformFile extends PlatformFile {
   }) : _xFile = xFile,
        _bytesLength = bytesLength;
 
+  /// Creates an [AndroidPlatformFile] from a platform channel map payload.
   factory AndroidPlatformFile.fromMap(Map<Object?, Object?> data) {
     final String path = data['path'] as String? ?? '';
     final String rawName = data['name'] as String? ?? '';
@@ -47,14 +49,11 @@ base class AndroidPlatformFile extends PlatformFile {
       safHandle = AndroidSAFHandle.fromMap(safMap);
     }
 
-    final Uint8List? bytes = data['bytes'] as Uint8List?;
-
     return AndroidPlatformFile(
       name: name,
       uri: uri,
       safHandle: safHandle,
-      xFile: path.isNotEmpty ? XFile(path, name: name, bytes: bytes) : null,
-      bytesLength: bytes?.lengthInBytes ?? (data['size'] as int?),
+      bytesLength: data['size'] as int?,
     );
   }
 
@@ -75,19 +74,25 @@ base class AndroidPlatformFile extends PlatformFile {
     final file = _xFile;
     if (file != null) return file;
     if (uri.scheme == 'file') {
-      return XFile(uri.toFilePath(), name: name);
+      return XFile.fileSystem(path: uri.toFilePath());
     }
-    return XFile(uri.toString(), name: name);
+    return XFile.scopedStorage(uri: uri.toString());
+  }
+
+  /// The size Android already reported for this file when it was picked.
+  @override
+  int? lengthSync() {
+    return _bytesLength;
   }
 
   @override
-  Future<int> length() async {
+  Future<int?> length() async {
     final len = _bytesLength;
-    if (len != null && len > 0) return len;
+    if (len != null) return len;
     try {
       return await xFile.length();
     } catch (_) {
-      return 0;
+      return null;
     }
   }
 

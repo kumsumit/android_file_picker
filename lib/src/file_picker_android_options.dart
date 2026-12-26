@@ -24,6 +24,7 @@ final class AndroidSAFOptions {
     this.grant = AndroidSAFGrant.transient,
     this.accessMode = AndroidSAFAccessMode.readOnly,
     this.persistGrant = true,
+    this.copyToCache = true,
   });
 
   /// The grant to use with the Android Storage Access Framework.
@@ -41,11 +42,29 @@ final class AndroidSAFOptions {
   /// Defaults to `true`.
   final bool persistGrant;
 
+  /// Whether a picked document is copied into the app's cache directory.
+  ///
+  /// When `false` the document is not copied: the picked file reports its
+  /// `content://` URI as [PlatformFile.uri] (so [PlatformFile.path] is `null`)
+  /// and its size as reported by the document provider, or no size when the
+  /// provider reports none. Use this for large files such as videos, where a
+  /// second copy costs storage and time, together with
+  /// [AndroidSAFGrant.lifetime] when the URI has to stay readable after the app
+  /// restarts.
+  ///
+  /// A file that was not copied has no [PlatformFile.path].
+  /// [PlatformFile.readAsBytes], [PlatformFile.readAsByteStream] and
+  /// [PlatformFile.xFile] read it through the system's `ContentResolver`.
+  ///
+  /// Defaults to `true`.
+  final bool copyToCache;
+
   Map<String, Object?> toMap() {
     return {
       'grant': grant.name,
       'access': accessMode.name,
       'autoPersist': persistGrant,
+      'copyToCache': copyToCache,
     };
   }
 }

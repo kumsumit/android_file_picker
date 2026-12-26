@@ -2,6 +2,7 @@ package com.mr.flutter.plugin.filepicker
 
 import android.app.Activity
 import android.content.Context
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -23,12 +24,8 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -64,7 +61,6 @@ object FileUtils {
         activity: Activity,
         data: Intent?,
         compressionQuality: Int,
-        loadDataToMemory: Boolean,
         type: String,
         androidSafOptions: java.util.HashMap<*, *>?
     ) {
@@ -74,17 +70,13 @@ object FileUtils {
                 return@launch
             }
 
-            val grantStr = androidSafOptions?.get("grant") as? String
-            val accessStr = androidSafOptions?.get("access") as? String
-            val autoPersist = (androidSafOptions?.get("autoPersist") as? Boolean) ?: true
-            
-            val isPersist = grantStr == "lifetime"
-            val isReadWrite = accessStr == "readWrite"
-
-            val hasSafOptions = androidSafOptions != null
+            val safOptions = SafOptions.from(androidSafOptions)
+            val isReadWrite = safOptions.readWrite
+            val hasSafOptions = safOptions.requested
+            val copiesToCache = safOptions.copiesToCache
 
             fun maybeTakePersistableUriPermission(uri: Uri) {
-                 if (isPersist && autoPersist) {
+                 if (safOptions.persistsGrant) {
                      try {
                          val requestedFlags = if (isReadWrite) {
                             android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -117,9 +109,9 @@ object FileUtils {
                             var uri = data.clipData!!.getItemAt(i).uri
                             maybeTakePersistableUriPermission(uri)
                             uri = processUri(activity, uri, compressionQuality)
-                            addFile(activity, uri, loadDataToMemory, files, hasSafOptions, isReadWrite)
+                            addFile(activity, uri, files, hasSafOptions, isReadWrite, copiesToCache)
                         }
-                        finishWithSuccess(files)
+                        handleFileResult(files)
                     }
 
                     data.data != null -> {
@@ -143,7 +135,7 @@ object FileUtils {
                             }
                         } else {
                             maybeTakePersistableUriPermission(data.data!!)
-                            addFile(activity, uri, loadDataToMemory, files, hasSafOptions, isReadWrite)
+                            addFile(activity, uri, files, hasSafOptions, isReadWrite, copiesToCache)
                             handleFileResult(files)
                         }
                     }
@@ -152,9 +144,9 @@ object FileUtils {
                         val fileUris = getSelectedItems(data.extras!!)
                         fileUris?.filterIsInstance<Uri>()?.forEach { uri ->
                             maybeTakePersistableUriPermission(uri)
-                            addFile(activity, uri, loadDataToMemory, files, hasSafOptions, isReadWrite)
+                            addFile(activity, uri, files, hasSafOptions, isReadWrite, copiesToCache)
                         }
-                        finishWithSuccess(files)
+                        handleFileResult(files)
                     }
 
                     else -> finishWithError(
@@ -166,7 +158,7 @@ object FileUtils {
                 Log.e(TAG, "Out of memory while processing selected files.", oom)
                 finishWithError(
                     "out_of_memory",
-                    "Selected files are too large to load into memory. Disable withData or use withReadStream."
+                    "Selected files are too large to process."
                 )
             } catch (e: Exception) {
                 finishWithError("file_picker_error", e.message ?: "Unknown error")
@@ -179,12 +171,8 @@ object FileUtils {
         uri: Uri,
         bytes: ByteArray?
     ): Uri {
-        context.contentResolver.openOutputStream(uri)?.use { output ->
-            bytes?.let {
-                output.write(it)
-            }
-        }
-
+        val data = bytes ?: throw IOException("No file bytes were provided to the save operation.")
+        SaveFileWriter.write(DocumentStream.open(context.contentResolver, uri), data)
         return uri
     }
 
@@ -207,8 +195,10 @@ object FileUtils {
     fun FilePickerDelegate.startFileExplorer() {
         val intent: Intent
 
-        // Temporary fix, remove this null-check after Flutter Engine 1.14 has landed on stable
+        // Every pick sets a type, but answer instead of leaving the Dart call
+        // waiting forever if one ever does not.
         if (type == null) {
+            finishWithError("invalid_type", "No file type was given for the pick.")
             return
         }
 
@@ -268,15 +258,7 @@ object FileUtils {
                 )
             }
         }
-        if (intent.resolveActivity(activity.packageManager) != null) {
-            activity.startActivityForResult(intent, REQUEST_CODE)
-        } else {
-            Log.e(
-                FilePickerDelegate.TAG,
-                "Can't find a valid activity to handle the request. Make sure you've a file explorer installed."
-            )
-            finishWithError("explorer_not_found", "Can't find a valid activity to handle the request. Make sure you have a file explorer installed.")
-        }
+        launchFileExplorer(intent, REQUEST_CODE)
     }
 
     /**
@@ -284,7 +266,6 @@ object FileUtils {
      *
      * @param type The file types that will be selectable.
      * @param isMultipleSelection Whether multiple files can be selected.
-     * @param withData Whether the file data should be loaded into memory.
      * @param allowedExtensions The allowed file extensions for custom file types.
      * @param compressionQuality The compression quality for images.
      * @param result The MethodChannel result to send the file picking result to.
@@ -292,7 +273,6 @@ object FileUtils {
     fun FilePickerDelegate?.startFileExplorer(
         type: String?,
         isMultipleSelection: Boolean?,
-        withData: Boolean?,
         allowedExtensions: ArrayList<String>,
         compressionQuality: Int? = 0,
         androidSafOptions: java.util.HashMap<*, *>?,
@@ -306,14 +286,30 @@ object FileUtils {
         if (isMultipleSelection != null) {
             this?.isMultipleSelection = isMultipleSelection
         }
-        if (withData != null) {
-            this?.loadDataToMemory = withData
-        }
         this?.allowedExtensions = allowedExtensions
         if (compressionQuality != null) {
             this?.compressionQuality = compressionQuality
         }
         this?.androidSafOptions = androidSafOptions
+
+        // Persist the request so its result can still be delivered through
+        // retrieveLostData if Android destroys the activity while the picker
+        // is open. Directory picks are not recoverable.
+        this?.let { delegate ->
+            val context = delegate.activity.applicationContext
+            if (type != null && type != "dir") {
+                LostDataStore.saveRequest(
+                    context,
+                    LostDataStore.PendingRequest(
+                        type,
+                        delegate.compressionQuality,
+                        androidSafOptions
+                    )
+                )
+            } else {
+                LostDataStore.clearRequest(context)
+            }
+        }
 
         this?.startFileExplorer()
     }
@@ -331,8 +327,20 @@ object FileUtils {
                 return CSV_MIME_TYPE
             }
             MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(extension.lowercase(Locale.getDefault()))
+                .getMimeTypeFromExtension(FileExtension.normalize(extension))
                 ?.let { return it }
+
+            // The extension is unknown to the device's MimeTypeMap (e.g. a
+            // niche format like .gpx). Falling through to content sniffing
+            // here would sniff the underlying format rather than the
+            // extension, e.g. a .gpx file is valid XML and sniffs as
+            // text/xml, whose own registered default extension is .xml, not
+            // .gpx. The system's "create document" picker honors that
+            // declared type and "corrects" the suggested file name by
+            // appending its own extension, corrupting the one the caller
+            // asked for. A wildcard type has no default extension of its
+            // own, so the picker leaves the requested name alone.
+            return "*/*"
         }
 
         val detectedType = guessMimeTypeFromBytes(bytes)
@@ -362,7 +370,8 @@ object FileUtils {
         type: String?,
         initialDirectory: String?,
         bytes: ByteArray?,
-        result: MethodChannel.Result
+        result: MethodChannel.Result,
+        asStream: Boolean = false
     ) {
         if (!this.setPendingMethodCallResult(result)) {
             finishWithAlreadyActiveError(result)
@@ -375,6 +384,7 @@ object FileUtils {
         }
         this.bytes = bytes
         this.saveFileName = fileName
+        this.saveAsStream = asStream
         if ("dir" != type) {
             try {
                 intent.type = getMimeTypeForBytes(fileName = fileName, bytes = bytes)
@@ -393,12 +403,28 @@ object FileUtils {
                 intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialDirectory.toUri())
             }
         }
-        if (intent.resolveActivity(activity.packageManager) != null) {
-            activity.startActivityForResult(intent, SAVE_FILE_CODE)
-        } else {
+        launchFileExplorer(intent, SAVE_FILE_CODE)
+    }
+
+    /**
+     * Starts [intent], or fails with `explorer_not_found` when no app on the
+     * device can handle it.
+     *
+     * Asking `resolveActivity()` first is not reliable: since Android 11 it
+     * only sees the apps this app is allowed to see, and some devices hide the
+     * system documents picker from it even though it can be launched (#2282).
+     * Starting the activity does not depend on that visibility, so the
+     * activity is started directly and only a real absence of a handler is
+     * reported, as Android recommends.
+     */
+    private fun FilePickerDelegate.launchFileExplorer(intent: Intent, requestCode: Int) {
+        try {
+            activity.startActivityForResult(intent, requestCode)
+        } catch (e: ActivityNotFoundException) {
             Log.e(
                 FilePickerDelegate.TAG,
-                "Can't find a valid activity to handle the request. Make sure you've a file explorer installed."
+                "Can't find a valid activity to handle the request. Make sure you've a file explorer installed.",
+                e
             )
             finishWithError("explorer_not_found", "Can't find a valid activity to handle the request. Make sure you have a file explorer installed.")
         }
@@ -420,14 +446,7 @@ object FileUtils {
         }
 
         val currentName = getFileName(uri, context) ?: return uri
-        val escapedExtension = Regex.escape(extension)
-
-        var (baseName, suffix) = extractBaseNameAndSuffix(currentName, escapedExtension)
-
-        // Clean up baseName if it already has one or more " (M)" suffixes to prevent nesting.
-        val normalized = normalizeBaseNameAndSuffix(baseName, suffix)
-        baseName = normalized.first
-        suffix = normalized.second
+        val (baseName, suffix) = SavedFileName.baseNameAndSuffix(currentName, extension)
 
         var finalUri = uri
         var success = false
@@ -477,52 +496,6 @@ object FileUtils {
         return finalUri
     }
 
-    private fun extractBaseNameAndSuffix(currentName: String, escapedExtension: String): Pair<String, Int?> {
-        // Android duplicate style "name.ext (N)" that we normalize. Example: "report.pdf (1)"
-        val androidCollisionRegex = Regex("^(.*)\\.$escapedExtension \\((\\d+)\\)$")
-        // Desired style "name (N).ext"
-        val normalizedCollisionRegex = Regex("^(.*) \\((\\d+)\\)\\.$escapedExtension$")
-        // Regular "name.ext"
-        val plainNameRegex = Regex("^(.*)\\.$escapedExtension$")
-
-        return when {
-            androidCollisionRegex.matches(currentName) -> {
-                val match = androidCollisionRegex.matchEntire(currentName)!!
-                match.groupValues[1] to match.groupValues[2].toInt()
-            }
-            normalizedCollisionRegex.matches(currentName) -> {
-                val match = normalizedCollisionRegex.matchEntire(currentName)!!
-                match.groupValues[1] to match.groupValues[2].toInt()
-            }
-            plainNameRegex.matches(currentName) -> {
-                val match = plainNameRegex.matchEntire(currentName)!!
-                match.groupValues[1] to null
-            }
-            else -> {
-                currentName to null
-            }
-        }
-    }
-
-    private fun normalizeBaseNameAndSuffix(baseName: String, suffix: Int?): Pair<String, Int?> {
-        var normalizedBaseName = baseName
-        var normalizedSuffix = suffix
-        // Trailing numeric suffix chunk "name (N)" we repeatedly strip and accumulate.
-        // Example: "report (1)" -> base "report", suffix +1
-        val baseNameSuffixRegex = Regex("^(.*) \\((\\d+)\\)$")
-
-        while (true) {
-            val baseMatch = baseNameSuffixRegex.matchEntire(normalizedBaseName) ?: break
-
-            val realBase = baseMatch.groupValues[1]
-            val baseSuffix = baseMatch.groupValues[2].toInt()
-            normalizedBaseName = realBase
-            normalizedSuffix = (normalizedSuffix ?: 0) + baseSuffix
-        }
-
-        return normalizedBaseName to normalizedSuffix
-    }
-
     private fun processUri(activity: Activity, uri: Uri, compressionQuality: Int): Uri {
         return if (compressionQuality > 0 && isImage(activity.applicationContext, uri)) {
             compressImage(uri, compressionQuality, activity.applicationContext)
@@ -534,12 +507,12 @@ object FileUtils {
     private fun addFile(
         activity: Activity,
         uri: Uri,
-        loadDataToMemory: Boolean,
         files: MutableList<FileInfo>,
         hasSafOptions: Boolean = false,
-        isReadWrite: Boolean = false
+        isReadWrite: Boolean = false,
+        copiesToCache: Boolean = true
     ) {
-        openFileStream(activity, uri, loadDataToMemory, hasSafOptions, isReadWrite)?.let { file ->
+        openFileStream(activity, uri, hasSafOptions, isReadWrite, copiesToCache)?.let { file ->
             files.add(file)
         }
     }
@@ -560,29 +533,67 @@ object FileUtils {
 
         val mimes = ArrayList<String>()
 
-        for (i in allowedExtensions.indices) {
-            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                allowedExtensions[i]
-            )
+        for (allowedExtension in allowedExtensions) {
+            val extension = FileExtension.normalize(allowedExtension)
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
             if (mime == null) {
                 Log.w(
                     TAG,
-                    "Custom file type '" + allowedExtensions[i] + "' is unsupported and will not be filtered."
+                    "Custom file type '$allowedExtension' has no known mime type and will not be filtered by the system picker."
                 )
-                return ArrayList(listOf("*/*"))
+                continue
             }
 
             mimes.add(mime)
-            if(allowedExtensions[i] == CSV_EXTENSION) {
+            if (extension == CSV_EXTENSION) {
                 // Add the standard CSV mime type.
                 mimes.add(CSV_MIME_TYPE)
             }
         }
+
+        if (mimes.isEmpty()) {
+            Log.w(
+                TAG,
+                "None of the custom file types $allowedExtensions have a known mime type, falling back to */*."
+            )
+            return ArrayList(listOf("*/*"))
+        }
+
         Log.d(
             TAG,
             "Custom file types are $allowedExtensions. The mime types were detected as $mimes."
         )
         return mimes
+    }
+
+    /**
+     * The size the provider reports for [uri], or null when it reports none:
+     * 0 would say the file is known to be empty.
+     * Read as a `Long`: a video of 2 GB or more overflows an `Int`.
+     */
+    @JvmStatic
+    fun getFileSize(uri: Uri, context: Context): Long? {
+        try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            ).use { cursor ->
+                cursor?.let {
+                    if (it.moveToFirst()) {
+                        val column = it.getColumnIndexOrThrow(OpenableColumns.SIZE)
+                        if (!it.isNull(column)) {
+                            return it.getLong(column)
+                        }
+                    }
+                }
+            }
+        } catch (ex: Exception) {
+            Log.e(TAG, "Failed to read file size: $ex")
+        }
+        return null
     }
 
     @JvmStatic
@@ -634,7 +645,7 @@ object FileUtils {
 
     private fun getCompressFormat(context: Context, uri: Uri): Bitmap.CompressFormat {
         val format = getFileExtension(context, uri)
-        return when (format!!.uppercase(Locale.getDefault())) {
+        return when (format?.uppercase(Locale.ROOT)) {
             "PNG" -> Bitmap.CompressFormat.PNG
             "WEBP" -> Bitmap.CompressFormat.WEBP
             else -> Bitmap.CompressFormat.JPEG
@@ -651,14 +662,14 @@ object FileUtils {
 
     @JvmStatic
     fun compressImage(originalImageUri: Uri, compressionQuality: Int, context: Context): Uri {
-        val compressedUri: Uri
         try {
             // First pass: decode only the image bounds so a subsampling factor
             // can be computed without loading the full bitmap into memory.
             val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(originalImageUri).use { imageStream ->
-                BitmapFactory.decodeStream(imageStream, null, boundsOptions)
-            }
+            val boundsStream = context.contentResolver.openInputStream(originalImageUri)
+                ?: throw IOException("Cannot open selected image: $originalImageUri")
+            boundsStream.use { BitmapFactory.decodeStream(it, null, boundsOptions) }
+
             val decodeOptions = BitmapFactory.Options().apply {
                 inSampleSize = calculateInSampleSize(
                     boundsOptions,
@@ -666,22 +677,28 @@ object FileUtils {
                     MAX_COMPRESSED_IMAGE_DIMENSION
                 )
             }
-            context.contentResolver.openInputStream(originalImageUri).use { imageStream ->
-                val compressFormat = getCompressFormat(context, originalImageUri)
-                val compressedFile = createImageFile(context, compressFormat)
-                val originalBitmap = BitmapFactory.decodeStream(imageStream, null, decodeOptions)
+
+            val imageStream = context.contentResolver.openInputStream(originalImageUri)
+                ?: throw IOException("Cannot reopen selected image: $originalImageUri")
+            return imageStream.use { input ->
+                val bitmap = BitmapFactory.decodeStream(input, null, decodeOptions)
                     ?: throw IOException("Failed to decode image: $originalImageUri")
-                // Compress and save the image
-                val fileOutputStream = FileOutputStream(compressedFile)
-                originalBitmap.compress(compressFormat, compressionQuality, fileOutputStream)
-                fileOutputStream.flush()
-                fileOutputStream.close()
-                compressedUri = Uri.fromFile(compressedFile)
+                try {
+                    val format = getCompressFormat(context, originalImageUri)
+                    val compressedFile = createImageFile(context, format)
+                    CompressedBitmapWriter.write(compressedFile) { output ->
+                        bitmap.compress(format, compressionQuality, output)
+                    }
+                    Uri.fromFile(compressedFile)
+                } finally {
+                    // Bitmap pixel storage can be many tens of MB; release it
+                    // promptly rather than retaining it until a later GC.
+                    bitmap.recycle()
+                }
             }
         } catch (e: IOException) {
             throw RuntimeException(e)
         }
-        return compressedUri
     }
 
     /**
@@ -709,9 +726,9 @@ object FileUtils {
 
     @Throws(IOException::class)
     private fun createImageFile(context: Context, compressFormat: Bitmap.CompressFormat): File {
-        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date())
         val imageFileName = "IMAGE_" + timeStamp + "_"
-        val storageDir = context.cacheDir
+        val storageDir = File(context.cacheDir, "file_picker").apply { mkdirs() }
         return File.createTempFile(imageFileName, "." + getCompressFormatBasedFileExtension(compressFormat), storageDir)
     }
 
@@ -738,83 +755,54 @@ object FileUtils {
         return true
     }
 
-    private fun loadData(file: File, fileInfo: FileInfo.Builder) {
-        try {
-            val size = file.length().toInt()
-            val bytes = ByteArray(size)
-
-            try {
-                val buf = BufferedInputStream(FileInputStream(file))
-                buf.read(bytes, 0, bytes.size)
-                buf.close()
-            } catch (e: FileNotFoundException) {
-                Log.e(TAG, "File not found: " + e.message, null)
-            } catch (e: IOException) {
-                Log.e(TAG, "Failed to close file streams: " + e.message, null)
-            }
-            fileInfo.withData(bytes)
-        } catch (e: Exception) {
-            Log.e(
-                TAG,
-                "Failed to load bytes into memory with error $e. Probably the file is too big to fit device memory. Bytes won't be added to the file this time."
-            )
-        }
-    }
-
     @JvmStatic
     fun openFileStream(
-        context: Context, 
-        uri: Uri, 
-        withData: Boolean,
+        context: Context,
+        uri: Uri,
         hasSafOptions: Boolean = false,
-        isReadWrite: Boolean = false
+        isReadWrite: Boolean = false,
+        copiesToCache: Boolean = true
     ): FileInfo? {
-        var fileInputStream: InputStream? = null
-        var fileOutputStream: FileOutputStream? = null
         val fileInfo = FileInfo.Builder()
         val fileName = getFileName(uri, context)
-        val path =
-            context.cacheDir.absolutePath + "/file_picker/" + System.currentTimeMillis() + "/" + (fileName
-                ?: "unamed")
 
-        val file = File(path)
-        
-        val safeDir = File(context.cacheDir.absolutePath + "/file_picker/").canonicalPath
-        if (!file.canonicalPath.startsWith(safeDir)) {
-            throw SecurityException("Path traversal detected. Escaping the intended cache directory is not allowed.")
+        // Only a content URI can be handed back as it is; anything else (a
+        // compressed image is a file URI already) keeps the cached copy.
+        if (!copiesToCache && uri.scheme == "content") {
+            fileInfo
+                .withPath(uri.toString())
+                .withName(fileName)
+                .withUri(uri)
+                .withSize(getFileSize(uri, context))
+
+            if (hasSafOptions) {
+                val safHandleMap = java.util.HashMap<String, Any>()
+                safHandleMap["uri"] = uri.toString()
+                safHandleMap["access"] = if (isReadWrite) "readWrite" else "readOnly"
+                fileInfo.withSafHandle(safHandleMap)
+            }
+
+            return fileInfo.build()
         }
+        val file = PickerPaths.uniqueCachedFile(context.cacheDir, fileName)
+        val path = file.path
 
-        if (!file.exists()) {
-            try {
-                file.parentFile?.mkdirs()
-
-                fileInputStream = context.contentResolver.openInputStream(uri)
-                fileOutputStream = FileOutputStream(file)
-
-                val out = BufferedOutputStream(fileOutputStream)
-                val buffer = ByteArray(8192)
-                var len: Int
-
-                while ((fileInputStream!!.read(buffer).also { len = it }) >= 0) {
-                    out.write(buffer, 0, len)
-                }
-                out.flush()
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to retrieve and cache file: " + e.message, e)
-                return null
-            } finally {
-                try {
-                    fileOutputStream?.fd?.sync()
-                    fileOutputStream?.close()
-                    fileInputStream?.close()
-                } catch (ex: IOException) {
-                    Log.e(TAG, "Failed to close file streams: " + ex.message, ex)
+        try {
+            file.parentFile?.mkdirs()
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IOException("The selected document cannot be opened: $uri")
+            input.use { source ->
+                FileOutputStream(file).use { output ->
+                    source.copyTo(output, bufferSize = 64 * 1024)
+                    output.fd.sync()
                 }
             }
-        }
-
-        if (withData) {
-            loadData(file, fileInfo)
+        } catch (e: Exception) {
+            // A failed copy must never be reused as a valid cached document.
+            file.delete()
+            file.parentFile?.delete()
+            Log.e(TAG, "Failed to retrieve and cache file: " + e.message, e)
+            return null
         }
 
         fileInfo
@@ -831,26 +819,6 @@ object FileUtils {
         }
 
         return fileInfo.build()
-    }
-
-    private fun getPathFromTreeUri(uri: Uri): String {
-        val docId = DocumentsContract.getTreeDocumentId(uri)
-        val parts = docId.split(":")
-
-        // Check if the URI corresponds to external storage
-        return if (parts.size > 1) {
-            val volumeId = parts[0]
-            val path = parts[1]
-
-            // Map volume ID to external storage path
-            if ("primary".equals(volumeId, ignoreCase = true)) {
-                "${Environment.getExternalStorageDirectory()}/$path"
-            } else {
-                "/storage/$volumeId/$path"
-            }
-        } else {
-            "${Environment.getExternalStorageDirectory()}/${parts.last()}"
-        }
     }
 
     @JvmStatic
@@ -882,37 +850,10 @@ object FileUtils {
             }
         }
 
-        var volumePath = getPathFromTreeUri(treeUri)
-
-        if (volumePath.endsWith(File.separator)) {
-            volumePath = volumePath.dropLast(1)
-        }
-
-        var documentPath = getDocumentPathFromTreeUri(treeUri)
-
-        if (documentPath.endsWith(File.separator)) {
-            documentPath = documentPath.dropLast(1)
-        }
-        return if (documentPath.isNotEmpty()) {
-            if (volumePath.endsWith(documentPath)) {
-                volumePath
-            } else {
-                if (documentPath.startsWith(File.separator)) {
-                    volumePath + documentPath
-                } else {
-                    volumePath + File.separator + documentPath
-                }
-            }
-        } else {
-            volumePath
-        }
-    }
-
-    private fun getDocumentPathFromTreeUri(treeUri: Uri): String {
-        val docId = DocumentsContract.getTreeDocumentId(treeUri)
-        val split = docId.split(":".toRegex()).dropLastWhile { it.isEmpty() }.toTypedArray()
-        return if ((split.size >= 2)) split[1]
-        else File.separator
+        return PickerPaths.directoryPath(
+            DocumentsContract.getTreeDocumentId(treeUri),
+            Environment.getExternalStorageDirectory().toString()
+        )
     }
 
     private fun recursiveDeleteFile(file: File?) {

@@ -1,9 +1,9 @@
 name: android_file_picker
-description: Android implementation of the file_picker plugin.
-version: 1.0.0
+description: Android implementation of the file_picker plugin, supporting file picking, saving, and Storage Access Framework (SAF) URI grants.
+version: 2.4.2
 publish_to: none
-homepage: https://github.com/miguelpruivo/flutter_file_picker/tree/master/packages/file_picker_android
-repository: https://github.com/miguelpruivo/flutter_file_picker/tree/master/packages/file_picker_android
+homepage: https://github.com/vicajilau/flutter_file_picker/tree/main/packages/file_picker_android
+repository: https://github.com/vicajilau/flutter_file_picker/tree/main/packages/file_picker_android
 topics:
   - file-picker
   - android
@@ -11,8 +11,8 @@ topics:
 resolution: workspace
 
 environment:
-  sdk: ">=3.12.0 <4.0.0"
-  flutter: ">=3.44.0"
+  sdk: ">=3.14.0 <4.0.0"
+  flutter: ">=3.50.0"
 
 flutter:
   plugin:
@@ -28,10 +28,12 @@ dependencies:
     sdk: flutter
   file_picker_platform_interface:
     git: https://github.com/kumsumit/file_picker_platform_interface.git
-  cross_file: ^0.3.5+4
+  cross_file: ^0.4.1
   path: ^1.9.1
 
 dev_dependencies:
+  cross_file_android: ^1.0.0
+  cross_file_platform_interface: ^1.2.0
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
